@@ -9,7 +9,9 @@ Vérifie les bonnes pratiques attendues par l'équipe Manitowoc :
     vEnv) ; les zones (BRZ/SLV/GLD) sont des schémas à l'intérieur de cette
     base, pas des bases séparées
   - présence d'un bloc DECLARE ... vEnv ... pour piloter l'environnement
-  - présence d'un en-tête de commentaire (Auteur / Date / Description)
+  - en-tête de commentaire (Auteur / Date / Description) : recommandé mais
+    optionnel — son absence est signalée (::warning::, visible dans le
+    résumé de la PR) mais ne bloque jamais le déploiement
   - pas de mot de passe ou de clé en clair dans le script
   - vEnv doit toujours être déclaré avec une valeur non-prod ('QUA' ou
     'DEV') dans le fichier, jamais 'PRD' : le développeur peut committer
@@ -65,11 +67,15 @@ def log(message: str) -> None:
 
 
 def annotate(violation: "Violation") -> None:
-    """Émet une annotation GitHub Actions (::error::) pour que la violation
-    s'affiche directement sur la ligne concernée dans l'onglet 'Files
-    changed' de la PR, en plus du log texte habituel."""
+    """Émet une annotation GitHub Actions pour que la violation s'affiche
+    directement sur la ligne concernée dans l'onglet 'Files changed' de la
+    PR, en plus du log texte habituel. ::error:: pour une violation
+    bloquante, ::warning:: pour une violation non bloquante (ex.
+    require-header-comment) qui ne doit pas être confondue avec une cause
+    d'échec du job."""
+    level = "error" if violation.blocking else "warning"
     print(
-        f"::error file={violation.file},line={violation.line},title=lint:{violation.rule}::{violation.message}"
+        f"::{level} file={violation.file},line={violation.line},title=lint:{violation.rule}::{violation.message}"
     )
 
 
@@ -209,6 +215,10 @@ def check_hardcoded_db(sql_no_comments: str, path: str) -> list[Violation]:
 
 
 def check_header_comment(raw: str, path: str) -> list[Violation]:
+    """Recommande (sans bloquer) un en-tête de commentaire (bloc
+    /* ... Auteur / Date / Description ... */) en début de fichier. Signalé
+    en ::warning:: si absent, mais blocking=False : ça n'empêche jamais le
+    lint de passer ni le déploiement d'avoir lieu."""
     violations = []
     head = raw[:1500]
     has_header = bool(re.search(r"/\*.*?(Auteur|Date).*?\*/", head, re.IGNORECASE | re.DOTALL))
@@ -216,7 +226,9 @@ def check_header_comment(raw: str, path: str) -> list[Violation]:
         violations.append(
             Violation(
                 path, 1, "require-header-comment",
-                "En-tête de commentaire manquant (bloc /* ... Auteur / Date / Description ... */).",
+                "En-tête de commentaire recommandé mais absent (bloc /* ... Auteur / Date / "
+                "Description ... */) — ceci est une recommandation, pas un blocage.",
+                blocking=False,
             )
         )
     return violations
@@ -299,8 +311,11 @@ def lint_file(path: str) -> list[Violation]:
     violations += check_warehouse_missing_np_prefix(clean, path)
     violations += check_zone_folder(path)
 
-    if violations:
-        log(f"❌ {path} : {len(violations)} violation(s)")
+    blocking_count = sum(1 for v in violations if v.blocking)
+    if blocking_count:
+        log(f"❌ {path} : {blocking_count} violation(s) bloquante(s), {len(violations) - blocking_count} avertissement(s)")
+    elif violations:
+        log(f"⚠️ {path} : OK, {len(violations)} avertissement(s) non bloquant(s)")
     else:
         log(f"✅ {path} : OK")
     return violations
@@ -346,6 +361,9 @@ def main(argv: list[str]) -> int:
         # lint_file ; on n'essaie simplement pas de calculer l'ordre.
         log(f"⚠️ Ordonnancement non calculé (fichier illisible) : {exc}")
 
+    blocking = [v for v in all_violations if v.blocking]
+    warnings = [v for v in all_violations if not v.blocking]
+
     if not all_violations:
         log(f"✅ Lint OK sur {len(files)} fichier(s).")
         write_step_summary(
@@ -355,24 +373,33 @@ def main(argv: list[str]) -> int:
         )
         return 0
 
-    log(f"❌ {len(all_violations)} violation(s) détectée(s) sur {len({v.file for v in all_violations})} fichier(s) :")
     for v in all_violations:
-        log(f"  ERREUR [{v.rule}] {v.file}:{v.line} → {v.message}")
+        tag = "ERREUR" if v.blocking else "AVERTISSEMENT"
+        log(f"  {tag} [{v.rule}] {v.file}:{v.line} → {v.message}")
         annotate(v)
 
+    if blocking:
+        log(f"❌ {len(blocking)} violation(s) bloquante(s) et {len(warnings)} avertissement(s) "
+            f"sur {len({v.file for v in all_violations})} fichier(s) :")
+        status_line = f"❌ {len(blocking)} violation(s) bloquante(s), {len(warnings)} avertissement(s)"
+    else:
+        log(f"⚠️ Lint OK (avec avertissement(s)) : {len(warnings)} avertissement(s) non bloquant(s) "
+            f"sur {len({v.file for v in all_violations})} fichier(s), aucune violation bloquante.")
+        status_line = f"⚠️ {len(warnings)} avertissement(s) non bloquant(s), aucune violation bloquante"
+
     summary_rows = "\n".join(
-        f"| `{v.file}` | {v.line} | `{v.rule}` | {v.message} |" for v in all_violations
+        f"| `{v.file}` | {v.line} | `{v.rule}` | {'Bloquant' if v.blocking else 'Avertissement'} | {v.message} |"
+        for v in all_violations
     )
     write_step_summary(
         "### Lint SQL\n\n"
-        f"❌ {len(all_violations)} violation(s) sur {len(files)} fichier(s) analysé(s).\n\n"
-        "| Fichier | Ligne | Règle | Cause |\n"
-        "|---|---|---|---|\n"
+        f"{status_line} sur {len(files)} fichier(s) analysé(s).\n\n"
+        "| Fichier | Ligne | Règle | Type | Cause |\n"
+        "|---|---|---|---|---|\n"
         f"{summary_rows}\n"
         f"{order_section}"
     )
 
-    blocking = [v for v in all_violations if v.blocking]
     return 1 if blocking else 0
 
 

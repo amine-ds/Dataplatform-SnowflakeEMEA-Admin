@@ -180,8 +180,12 @@ Bloque la PR si un fichier `.sql` modifié contient :
   dans la déclaration de la variable `vEnv` — une seule base par
   environnement, les zones (`BRZ`/`SLV`/`GLD`) sont des schémas à
   l'intérieur, pas des bases séparées
-- pas d'en-tête de commentaire (Auteur / Date / Description)
 - un mot de passe ou une clé privée écrits en clair dans le script
+
+Signale (sans bloquer) l'absence d'un en-tête de commentaire (Auteur /
+Date / Description) : c'est une recommandation, affichée en `::warning::`
+dans l'onglet *Files changed* et dans le résumé de la PR, mais qui ne fait
+jamais échouer le job lint ni n'empêche un déploiement.
 
 `DEV` et `QUA` sont tous deux acceptés par le lint dans un fichier
 **committé** : le développeur committe la valeur sur laquelle il a testé
