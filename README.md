@@ -4,20 +4,20 @@ Ce dépôt héberge uniquement la **logique** de lint et de déploiement,
 mutualisée entre dépôts clients : `scripts/lint_sql.py`,
 `scripts/deploy_snowflake.py`, `scripts/ordering.py`. Il n'y a ici **ni
 workflow, ni Environment, ni secret Snowflake**. Le workflow GitHub
-Actions complet, les Environments `qua`/`prd` et leurs secrets vivent dans
+Actions complet, les Environments `QUA`/`PRD` et leurs secrets vivent dans
 le dépôt qui porte le code SQL à déployer, par exemple
 **[amine-ds/Dataplatform-SnowflakeEMEA](https://github.com/amine-ds/Dataplatform-SnowflakeEMEA)**.
 
 ## 1. Pourquoi deux dépôts, et comment ils communiquent
 
 - `Dataplatform-SnowflakeEMEA` contient le code SQL (zones à la racine, voir
-  `pipeline-zones.json`), les 3 branches longues `DEV`/`QUAL`/`PRD`, **et**
+  `pipeline-zones.json`), les 3 branches longues `DEV`/`QUA`/`PRD`, **et**
   le fichier `.github/workflows/snowflake-cicd.yml` complet (lint +
-  déploiement), avec les Environments `qua`/`prd` (secrets + validation
-  obligatoire sur `prd`) configurés dans ce même dépôt.
+  déploiement), avec les Environments `QUA`/`PRD` (secrets + validation
+  obligatoire sur `PRD`) configurés dans ce même dépôt.
 - `Dataplatform-SnowflakeEMEA-Admin` (ce dépôt) ne contient que les scripts Python ci-dessus,
   sans aucun secret. Chaque job de `Dataplatform-SnowflakeEMEA` les récupère via un
-  second `actions/checkout@v4` (`repository: amine-ds/Dataplatform-SnowflakeEMEA-Admin`,
+  second `actions/checkout@v6` (`repository: amine-ds/Dataplatform-SnowflakeEMEA-Admin`,
   `path: _admin`), à côté du checkout normal qui apporte les fichiers SQL,
   puis exécute `_admin/scripts/lint_sql.py` / `_admin/scripts/deploy_snowflake.py`
   contre ces fichiers.
@@ -44,28 +44,30 @@ PRD ──(create branch TICKET-123)──> TICKET-123
                                         ▼  (merge, aucune pipeline)
                                        DEV
                                         │
-                                        ▼  (PR vers QUAL : lint + déploiement
+                                        ▼  (PR vers QUA : lint + déploiement
                                         │   automatique sur QUA, sans validation)
-                                       QUAL
+                                       QUA
                                         │
                                         ▼  (PR vers PRD : lint + déploiement
                                             sur PRD, validation manuelle requise)
                                        PRD
 ```
 
-(Les noms de branches `DEV`/`QUAL`/`PRD` sont en majuscules ; les
-Environments GitHub `qua`/`prd` et les codes d'environnement Snowflake
-`QUA`/`PRD` sont des identifiants distincts, choisis indépendamment.)
+(Les noms de branches `DEV`/`QUA`/`PRD`, les Environments GitHub
+`QUA`/`PRD` et les codes d'environnement Snowflake `QUA`/`PRD` sont trois
+espaces de nommage distincts, choisis indépendamment, qui partagent ici
+les mêmes libellés — voir la note en section 2 du README de
+`Dataplatform-SnowflakeEMEA`.)
 
 - Une branche de ticket est créée **depuis `PRD`** (jamais depuis `DEV` ou
-  `QUAL`), nommée généralement d'après le numéro de ticket.
+  `QUA`), nommée généralement d'après le numéro de ticket.
 - Merge dans `DEV` : **aucune pipeline ne se déclenche**. Le développeur a
   déjà testé manuellement sur son propre environnement DEV avant ce merge.
-- PR vers `QUAL` : lint automatique, puis déploiement automatique sur
+- PR vers `QUA` : lint automatique, puis déploiement automatique sur
   l'environnement Snowflake `QUA`, **sans validation manuelle**.
 - PR vers `PRD` : lint automatique, puis déploiement sur `PRD`, bloqué
   tant qu'un reviewer n'a pas cliqué "Approve and deploy" sur l'Environment
-  GitHub `prd` (configuré dans ce dépôt, voir section 3).
+  GitHub `PRD` (configuré dans ce dépôt, voir section 3).
 
 Comme pour l'ancien modèle à une seule branche, le déploiement a lieu
 **avant** le merge (sur la PR elle-même) : la PR reste ouverte le temps que
@@ -133,18 +135,19 @@ openssl rsa -in rsa_key.p8 -pubout -out rsa_key.pub
 `Settings > Environments` sur le dépôt qui porte le code SQL (ex.
 `amine-ds/Dataplatform-SnowflakeEMEA`) — **pas** sur `Dataplatform-SnowflakeEMEA-Admin`, qui n'a accès à
 aucun secret — → créer deux environnements, nommés **exactement**
-`qua` et `prd` (en minuscules — GitHub ne fait pas de correspondance
-insensible à la casse ; un nom différent fait créer un nouvel Environment
-vide à la volée, sans secret, symptôme observé : "Secrets manquants" alors
-qu'ils sont bien configurés ailleurs, sous un autre nom) :
+`QUA` et `PRD` (en majuscules — GitHub ne fait pas de correspondance
+insensible à la casse ; un nom différent, y compris une différence de
+casse, fait créer un nouvel Environment vide à la volée, sans secret,
+symptôme observé : "Secrets manquants" alors qu'ils sont bien configurés
+ailleurs, sous un autre nom) :
 
-**`qua`**
+**`QUA`**
 - Pas de "Required reviewers" (déploiement automatique, sans validation).
 - Environment secrets : `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER` (`SVC_CICD_QUAL`),
   `SNOWFLAKE_PRIVATE_KEY`, `SNOWFLAKE_PRIVATE_KEY_PASSPHRASE` (si clé
   chiffrée), `SNOWFLAKE_ROLE` (`ROLE_CICD_QUAL`), `SNOWFLAKE_WAREHOUSE`.
 
-**`prd`**
+**`PRD`**
 - **Required reviewers** : ajouter le ou les comptes GitHub des admins
   Snowflake habilités à valider le déploiement prod.
 - Ne PAS utiliser "Deployment branches and tags" restreint à une branche :
@@ -155,16 +158,20 @@ qu'ils sont bien configurés ailleurs, sous un autre nom) :
 - Environment secrets : mêmes noms que ci-dessus, avec les valeurs du
   compte `SVC_CICD_PROD` / `ROLE_CICD_PROD`.
 
-Ces noms d'Environment (`qua`/`prd`) doivent correspondre exactement à
-ceux utilisés par l'expression `environment:` du job `deploy` dans
-`.github/workflows/snowflake-cicd.yml` (dans `Dataplatform-SnowflakeEMEA`, pas ici).
+Ces noms d'Environment (`QUA`/`PRD`) doivent correspondre exactement, y
+compris la casse, à ceux utilisés par l'expression `environment:` du job
+`deploy` dans `.github/workflows/snowflake-cicd.yml` (dans
+`Dataplatform-SnowflakeEMEA`, pas ici) — ils coïncident ici avec le nom
+des branches Git (`QUA`/`PRD`) et les codes d'environnement Snowflake
+(`QUA`/`PRD`) : trois espaces de nommage distincts qui partagent les
+mêmes libellés dans ce dépôt client (voir la note en section 2).
 
 ### 3.3 Pour qu'un autre dépôt SQL utilise cette même pipeline mutualisée
 
 Il lui suffit de copier `.github/workflows/snowflake-cicd.yml` depuis
 `Dataplatform-SnowflakeEMEA` (le workflow pointe déjà vers
 `amine-ds/Dataplatform-SnowflakeEMEA-Admin@main` pour les scripts, sans rien à changer de
-ce côté), puis de créer **ses propres** Environments `qua`/`prd` avec
+ce côté), puis de créer **ses propres** Environments `QUA`/`PRD` avec
 **ses propres** secrets Snowflake (comptes de service distincts par
 client/dépôt — voir section 3.1). Seuls les scripts de ce dépôt
 (`Dataplatform-SnowflakeEMEA-Admin`) sont partagés ; chaque dépôt SQL garde son propre
@@ -305,7 +312,7 @@ comportement : ça révèle un prérequis manquant au lieu de le cacher) :
 
 L'ordre calculé et la raison de chaque dépendance détectée sont affichés
 dans le résumé du job **lint** (donc visibles **avant** toute validation
-manuelle, y compris sur l'Environment `prd`) — pas seulement dans le job
+manuelle, y compris sur l'Environment `PRD`) — pas seulement dans le job
 de déploiement.
 
 ### Convention de zones/dossiers par dépôt appelant (`pipeline-zones.json`)
