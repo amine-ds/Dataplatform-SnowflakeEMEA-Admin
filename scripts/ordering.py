@@ -1,73 +1,12 @@
 #!/usr/bin/env python3
-"""Calcule l'ordre de déploiement des fichiers .sql d'une PR, par détection
-automatique des dépendances entre eux.
-
-Principe (volontairement naïf — pas un vrai parseur SQL) :
-  1. Pour chaque fichier, on repère l'objet qu'il crée : on trouve la
-     clause CREATE ... IDENTIFIER(:var), puis on résout la valeur littérale
-     de `var` en remontant les concaténations (`||`) du DECLARE jusqu'à un
-     littéral ('...'). Si ce littéral contient un ou plusieurs points
-     (base.schéma.objet), on ne garde que le dernier segment ; si ce
-     segment commence par un préfixe d'environnement connu (DEV_/QUA_/
-     PRD_/NP_), on le retire — pour comparer les noms indépendamment de
-     l'environnement et de la convention utilisée.
-  2. Pour chaque paire de fichiers (A, B) de la PR : si le nom d'objet de A
-     apparaît comme mot entier dans le texte de B (hors commentaires),
-     alors A doit être déployé avant B. Un faux positif (contrainte en
-     trop) est sans gravité ; seule une boucle est bloquante.
-  3. Un script peut aussi déclarer une dépendance que la détection
-     automatique ne peut pas voir (SQL dynamique, nom construit morceau
-     par morceau) via un commentaire :
-         -- depends-on: NOM_OBJET[, AUTRE_NOM, ...]
-     Une dépendance vers un objet absent de la PR (donc déjà déployé par
-     une PR précédente) est silencieusement ignorée : il n'y a pas
-     d'ordre à gérer avec un objet qui existe déjà dans l'environnement
-     cible.
-  4. Tri topologique du graphe de dépendances obtenu, en départageant les
-     égalités par zone, puis par type d'objet (un TASK est toujours
-     départagé en dernier parmi les candidats prêts d'une même zone — une
-     task consomme généralement tout le reste ; -- depends-on peut comme
-     d'habitude forcer un ordre différent, cette dérogation reste une
-     contrainte dure appliquée avant le départage), puis par ordre
-     alphabétique du chemin — déterministe, donc reproductible d'un
-     environnement à l'autre. Une boucle fait échouer le calcul avec le
-     détail des fichiers en cause.
-
-Zones et convention de dossiers : ce module sert plusieurs dépôts
-appelants, qui n'organisent pas forcément leur SQL de la même façon (ex.
-`sql/brz/fichier.sql` chez l'un, `SILV/Dynamic_Tables/fichier.sql` chez un
-autre, avec des noms de zone différents). Plutôt que de coder en dur une
-seule convention, la zone d'un fichier est le premier segment de son
-chemin (à n'importe quelle profondeur) qui correspond à une zone connue,
-et "connue" se configure **par dépôt appelant** via un fichier
-`pipeline-zones.json` à sa racine — voir `load_zone_ranks()`. Sans ce
-fichier, la convention par défaut (`brz`/`slv`/`gld`) s'applique, donc les
-dépôts existants qui l'utilisent déjà n'ont rien à changer.
-
-Ce module n'a aucune dépendance lourde (pas de snowflake-connector, pas de
-cryptography) : il est importé tel quel par lint_sql.py (pour afficher
-l'ordre et la justification de chaque dépendance dans le résumé de la PR,
-AVANT toute validation manuelle) et par deploy_snowflake.py (pour
-réellement ordonner l'exécution).
-"""
 import json
 import re
 from pathlib import Path
 
-# Préfixes d'environnement reconnus dans un nom d'objet en dur, à retirer
-# pour comparer les noms indépendamment de l'environnement.
 ENV_NAME_PREFIXES = ("DEV_", "QUA_", "PRD_", "NP_")
 
-# Convention par défaut (ex. Manitowoc : sql/brz/..., sql/slv/..., sql/gld/...),
-# utilisée si le dépôt appelant ne fournit pas de pipeline-zones.json.
 DEFAULT_ZONE_RANKS = {"brz": 0, "slv": 1, "gld": 2}
 
-# Nom du fichier de configuration, à la racine du dépôt appelant : un objet
-# JSON {"NOM_ZONE": rang, ...} (insensible à la casse). Deux zones avec le
-# même rang sont déployées indifféremment l'une avant l'autre (ex. un bronze
-# "restreint" au même niveau que le bronze normal). Exemple pour un dépôt
-# organisé en <ZONE>/<TypeObjet>/fichier.sql plutôt que sql/<zone>/fichier.sql :
-#   {"BROZ": 0, "BROZ_RESTRICTED": 0, "SILV": 1, "Gold": 2}
 ZONE_CONFIG_FILENAME = "pipeline-zones.json"
 
 COMMENT_PATTERN_BLOCK = re.compile(r"/\*.*?\*/", re.DOTALL)
@@ -82,29 +21,18 @@ CREATE_OBJECT_PATTERN = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
-# Une task est toujours départagée en dernier parmi les fichiers prêts d'une
-# même zone (elle consomme généralement tout le reste : tables, vues,
-# fonctions, procédures, streams...) ; les autres types gardent l'ordre
-# alphabétique, qui n'a pas d'autre signification que la reproductibilité.
-# Ce tie-break ne s'applique qu'entre fichiers sans contrainte restante : une
-# dépendance explicite (détectée ou -- depends-on) reste une contrainte dure,
-# vérifiée avant ce départage, donc toujours prioritaire sur cette règle.
 _TASK_TYPE = "TASK"
 
 DEPENDS_ON_PATTERN = re.compile(r"--\s*depends-on\s*:\s*(.+)", re.IGNORECASE)
 
 
 def strip_comments(sql: str) -> str:
-    """Retire les commentaires -- et /* */ pour éviter les faux positifs."""
     sql = COMMENT_PATTERN_BLOCK.sub("", sql)
     sql = COMMENT_PATTERN_LINE.sub("", sql)
     return sql
 
 
 def load_zone_ranks() -> dict[str, int]:
-    """Charge la configuration des zones depuis <racine du dépôt appelant>/
-    pipeline-zones.json si présent, sinon renvoie la convention par défaut
-    (brz/slv/gld). Les clés sont normalisées en minuscules."""
     config_path = Path(ZONE_CONFIG_FILENAME)
     if not config_path.is_file():
         return dict(DEFAULT_ZONE_RANKS)
@@ -116,9 +44,6 @@ def load_zone_ranks() -> dict[str, int]:
 
 
 def zone_of(path: str, zone_ranks: dict[str, int] | None = None) -> str | None:
-    """Renvoie le premier segment du chemin (à n'importe quelle profondeur)
-    qui correspond à une zone connue (insensible à la casse), ou None si
-    aucun segment ne correspond."""
     ranks = zone_ranks if zone_ranks is not None else load_zone_ranks()
     for part in Path(path).parts:
         if part.lower() in ranks:
@@ -132,23 +57,14 @@ def _zone_rank(path: str, zone_ranks: dict[str, int]) -> int:
 
 
 def _type_rank(object_type: str) -> tuple[int, str]:
-    """Départage par type d'objet : un TASK passe toujours après tout le
-    reste (1, ...), les autres types gardent l'ordre alphabétique (0, ...)."""
     return (1, object_type) if object_type == _TASK_TYPE else (0, object_type)
 
 
 def parse_declared_vars(sql_no_comments: str) -> dict[str, str]:
-    """Renvoie {nom_variable: expression_brute} pour chaque `vXxx varchar :=
-    <expr>;` déclaré (dernière déclaration gagne en cas de redéclaration)."""
     return {m.group(1): m.group(2).strip() for m in DECLARE_VAR_PATTERN.finditer(sql_no_comments)}
 
 
 def resolve_var_literal(name: str, declared: dict[str, str], _seen: set[str] | None = None) -> str | None:
-    """Résout la valeur littérale d'une variable, en remontant les
-    concaténations `a || b || c` jusqu'au dernier morceau qui référence une
-    autre variable, récursivement, jusqu'à un littéral '...'. Renvoie None
-    si la variable n'est pas déclarée ou si on ne peut rien résoudre
-    (expression dynamique, boucle de variables, etc.)."""
     seen = _seen if _seen is not None else set()
     if name in seen or name not in declared:
         return None
@@ -167,8 +83,6 @@ def resolve_var_literal(name: str, declared: dict[str, str], _seen: set[str] | N
 
 
 def detect_object_name(sql_no_comments: str) -> tuple[str, str] | None:
-    """Renvoie (type_objet, nom_objet_sans_prefixe_env) créé par ce script,
-    ou None si aucun CREATE ... IDENTIFIER(:var) résoluble n'a été trouvé."""
     match = CREATE_OBJECT_PATTERN.search(sql_no_comments)
     if not match:
         return None
@@ -187,9 +101,6 @@ def detect_object_name(sql_no_comments: str) -> tuple[str, str] | None:
 
 
 def read_depends_on_names(sql_raw: str) -> list[str]:
-    """Lit les dépendances `-- depends-on: NOM[, NOM...]` déclarées dans le
-    fichier (dérogation manuelle pour les cas hors de portée de la
-    détection automatique, ex. SQL dynamique)."""
     names: list[str] = []
     for match in DEPENDS_ON_PATTERN.finditer(sql_raw):
         names += [n.strip() for n in match.group(1).split(",") if n.strip()]
@@ -203,11 +114,6 @@ class OrderingResult:
 
 
 def compute_deployment_order(files: list[str]) -> OrderingResult:
-    """Calcule l'ordre de déploiement des `files` (chemins), en ne
-    considérant que les dépendances ENTRE ces fichiers (un objet utilisé
-    mais absent de `files` existe déjà dans l'environnement cible, donc
-    n'a pas besoin d'ordre). Lève ValueError en cas de dépendance
-    circulaire, avec le détail des fichiers impliqués."""
     zone_ranks = load_zone_ranks()
 
     file_info: dict[str, dict] = {}
